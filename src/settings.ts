@@ -42,6 +42,11 @@ export class TabSpacesSettingTab extends PluginSettingTab {
 				desc: "Hide Obsidian's native tab-header row across every pane, for a cleaner view. Since that row is also where the native \"+\" button lives, use each group's \"new tab\" menu item to open a blank tab instead.",
 				control: { type: 'toggle', key: 'hideTabHeaders' },
 			},
+			{
+				type: 'group',
+				heading: 'Support',
+				items: [{ name: 'Buy me a coffee', desc: 'Working Tabs is free and built by one person. If it saves you time, a coffee helps keep it going.', render: renderCoffee }],
+			},
 		];
 	}
 
@@ -100,5 +105,20 @@ export class TabSpacesSettingTab extends PluginSettingTab {
 					await this.plugin.store.updateSettings({ hideTabHeaders: value });
 				})
 			);
+
+		new Setting(containerEl).setName('Support').setHeading();
+		renderCoffee(new Setting(containerEl));
 	}
+}
+
+/** Support row: shared by display() and getSettingDefinitions(). */
+function renderCoffee(setting: Setting): void {
+	setting
+		.setName('Buy me a coffee')
+		.setDesc('Working Tabs is free and built by one person. If it saves you time, a coffee helps keep it going.')
+		.addButton((btn) =>
+			btn.setButtonText('Buy me a coffee').onClick(() => {
+				window.open('https://buymeacoffee.com/notenerd', '_blank');
+			})
+		);
 }
