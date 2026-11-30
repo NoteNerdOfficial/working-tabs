@@ -1,6 +1,6 @@
 {
   "name": "working-tabs",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Group open tabs into named, switchable spaces for Obsidian",
   "main": "main.js",
   "scripts": {

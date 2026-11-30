@@ -557,6 +557,23 @@ var LeafSync = class {
      * yet" the same as "closed". */
     this.openingGroups = /* @__PURE__ */ new Set();
     /**
+     * Which pane (leaf.parent) each live group held at the end of the last
+     * pass, and through which anchor leaf. A group's pane is only ever
+     * recorded indirectly, as "wherever its anchor leaf is" -- but a leaf is
+     * not pinned to a pane: dragging a tab into another pane (natively, or
+     * via relocateLiveLeaf) moves the very same leaf object, id and all. When
+     * that leaf is a group's anchor, the group silently follows it into a
+     * pane some other group already owns, while its own pane, still open
+     * with its remaining tabs, looks unclaimed and gets a brand-new group.
+     * The result is two groups sharing one pane (closing either closes both,
+     * since closeGroup detaches the whole pane) plus a duplicate of the one
+     * left behind. This is what lets a pass tell "the anchor moved" apart
+     * from "the group moved" and keep the group with the pane it was in.
+     * In memory only: pane objects don't survive a restart, and the first
+     * pass after one falls back to claimContainers' tie-break.
+     */
+    this.lastPane = /* @__PURE__ */ new Map();
+    /**
      * Set for the duration of one reconcile pass so each leaf's view state is
      * read exactly once per pass instead of once per caller.
      *
@@ -682,7 +699,7 @@ var LeafSync = class {
    * tab, a canvas, any other plugin's view) -- not just notes.
    */
   async doReconcile(mode) {
-    var _a, _b;
+    var _a, _b, _c;
     const openLeafIds = /* @__PURE__ */ new Set();
     const keyToLeaf = /* @__PURE__ */ new Map();
     const containerLeaves = /* @__PURE__ */ new Map();
@@ -740,8 +757,7 @@ var LeafSync = class {
     for (const node of this.store.items) {
       if (node.type !== "group" || !node.homeLeafId || openLeafIds.has(node.homeLeafId))
         continue;
-      const survivingTab = this.store.children(node.id).find((t) => t.tabKey && keyToLeaf.has(t.tabKey));
-      const replacement = (survivingTab == null ? void 0 : survivingTab.tabKey) ? keyToLeaf.get(survivingTab.tabKey) : void 0;
+      const replacement = this.findReplacementAnchor(node, containerLeaves, keyToLeaf);
       if (replacement) {
         await this.store.setHomeLeaf(node.id, getLeafId(replacement));
         continue;
@@ -754,16 +770,7 @@ var LeafSync = class {
       if (this.store.children(node.id).length === 0)
         await this.store.remove(node.id);
     }
-    const claimedContainers = /* @__PURE__ */ new Map();
-    for (const node of this.store.items) {
-      if (node.type !== "group" || !node.homeLeafId)
-        continue;
-      const leaf = this.workspace.getLeafById(node.homeLeafId);
-      if (!leaf)
-        continue;
-      claimedContainers.set(leaf.parent, node.id);
-      this.applyAccent(node);
-    }
+    const claimedContainers = await this.claimLiveContainers(containerLeaves);
     for (const node of this.store.items) {
       if (node.type !== "group" || node.homeLeafId)
         continue;
@@ -795,7 +802,122 @@ var LeafSync = class {
       if (firstId)
         await this.store.setHomeLeaf(group.id, firstId);
       await this.syncGroupTabs(group.id, entries);
+      claimedContainers.set(container, group.id);
     }
+    this.lastPane.clear();
+    for (const [container, groupId] of claimedContainers) {
+      const leafId = (_c = this.store.find(groupId)) == null ? void 0 : _c.homeLeafId;
+      if (leafId)
+        this.lastPane.set(groupId, { leafId, container });
+    }
+  }
+  /** The pane a group was in last pass, provided its anchor is still the
+   * same leaf it was then (an explicit re-anchor, e.g. openGroup moving it
+   * into a fresh pane, is a deliberate move, not a drifted anchor). */
+  previousContainer(group) {
+    const prev = this.lastPane.get(group.id);
+    return prev && prev.leafId === group.homeLeafId ? prev.container : void 0;
+  }
+  /**
+   * A new anchor for a group whose anchor leaf has closed, or undefined if
+   * the group's whole pane is gone.
+   *
+   * Taken from the pane the group was in, whenever that's known: any leaf
+   * still open there is one of its tabs, whether or not it was ever recorded
+   * under it. Searching for "any leaf open anywhere with one of this group's
+   * tab keys" instead -- the only option before the pane was remembered --
+   * happily lands on the same note open in some other group's pane, and
+   * moves this group in there with it.
+   */
+  findReplacementAnchor(group, containerLeaves, keyToLeaf) {
+    var _a, _b;
+    const prev = this.previousContainer(group);
+    if (prev)
+      return (_b = (_a = containerLeaves.get(prev)) == null ? void 0 : _a[0]) == null ? void 0 : _b.leaf;
+    const otherPanes = /* @__PURE__ */ new Set();
+    for (const node of this.store.items) {
+      if (node.type !== "group" || node.id === group.id || !node.homeLeafId)
+        continue;
+      const leaf = this.workspace.getLeafById(node.homeLeafId);
+      if (leaf)
+        otherPanes.add(leaf.parent);
+    }
+    for (const tab of this.store.children(group.id)) {
+      const leaf = tab.tabKey ? keyToLeaf.get(tab.tabKey) : void 0;
+      if (leaf && !otherPanes.has(leaf.parent))
+        return leaf;
+    }
+    return void 0;
+  }
+  /**
+   * Works out which live group owns which pane, guaranteeing at most one
+   * group per pane. Two groups pointing into the same pane is never a
+   * legitimate state -- it's what makes closing one of them close the other
+   * too -- so it gets repaired here instead of trusted:
+   *
+   * - An anchor that moved to another pane (see lastPane) while the group's
+   *   own pane is still open is re-anchored back into that pane: the tab
+   *   moved, the group didn't.
+   * - If two groups still land on one pane, the one that was already there
+   *   keeps it (or, with no history to go on, the one whose recorded tabs
+   *   match more of what's in it). The other has lost its pane -- typically
+   *   its last tab was dragged into another group's -- and is handled like
+   *   any other group whose pane closed: dormant, minus records for tabs
+   *   that now live in another pane (they're mirrored into that pane's
+   *   group instead), and removed if that leaves it empty.
+   */
+  async claimLiveContainers(containerLeaves) {
+    var _a, _b, _c;
+    const candidates = [];
+    for (const node of this.store.items) {
+      if (node.type !== "group" || !node.homeLeafId)
+        continue;
+      const leaf = this.workspace.getLeafById(node.homeLeafId);
+      if (!leaf)
+        continue;
+      let container = leaf.parent;
+      const prev = this.previousContainer(node);
+      if (prev && prev !== container) {
+        const stayLeaf = (_b = (_a = containerLeaves.get(prev)) == null ? void 0 : _a[0]) == null ? void 0 : _b.leaf;
+        const stayId = stayLeaf ? getLeafId(stayLeaf) : void 0;
+        if (stayLeaf && stayId) {
+          await this.store.setHomeLeaf(node.id, stayId);
+          container = prev;
+        }
+      }
+      const liveKeys = new Set(((_c = containerLeaves.get(container)) != null ? _c : []).map((e) => e.identity.key));
+      const score = this.store.children(node.id).filter((t) => !t.done && t.tabKey && liveKeys.has(t.tabKey)).length;
+      candidates.push({ node, container, stayed: !prev || prev === container, score });
+    }
+    candidates.sort((a, b) => Number(b.stayed) - Number(a.stayed) || b.score - a.score);
+    const claimed = /* @__PURE__ */ new Map();
+    const displaced = [];
+    for (const { node, container } of candidates) {
+      if (claimed.has(container)) {
+        displaced.push(node);
+        continue;
+      }
+      claimed.set(container, node.id);
+      this.applyAccent(node);
+    }
+    if (displaced.length > 0) {
+      const liveKeys = /* @__PURE__ */ new Set();
+      for (const entries of containerLeaves.values())
+        for (const e of entries)
+          liveKeys.add(e.identity.key);
+      for (const node of displaced) {
+        await this.store.setHomeLeaf(node.id, void 0);
+        for (const tab of this.store.children(node.id)) {
+          if (tab.done)
+            continue;
+          if (tab.tabKey && liveKeys.has(tab.tabKey) || isBlankTab(tab))
+            await this.store.remove(tab.id);
+        }
+        if (this.store.children(node.id).length === 0)
+          await this.store.remove(node.id);
+      }
+    }
+    return claimed;
   }
   /** Adds any of `entries` not already tracked under `groupId`, and prunes
    * any currently-tracked, non-done tab whose leaf is no longer among them.
